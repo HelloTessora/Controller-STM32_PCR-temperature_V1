@@ -13,6 +13,9 @@ from serial.tools import list_ports
 from datetime import datetime
 from flask import Flask, jsonify, render_template, request
 
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
 
 # ==========================================
 # APPLICATION CONFIGURATION
@@ -77,14 +80,21 @@ ntc_data = {
     f"T{i}": None for i in range(1, 10)
 }
 
-data_lock = threading.Lock()
+raw_ntc_data = {
+    f"N{i}": [None] * 5 for i in range(1, 10)
+}
 
+cycle_id = 0
+cycle_timestamp = None
+
+data_lock = threading.Lock()
 
 # ==========================================
 # RECORDING SESSION
 # ==========================================
 
 session_lock = threading.Lock()
+excel_lock = threading.Lock()
 
 session = {
     "active": False,
@@ -96,7 +106,9 @@ session = {
     "remaining": 0,
     "rows": 0,
     "status": "Idle",
-    "filename": None
+    "filename": None,
+
+     "last_saved_cycle": 0
 }
 
 
@@ -126,6 +138,8 @@ def get_available_ports():
 def read_serial():
 
     global ser
+    global cycle_id
+    global cycle_timestamp
 
     while True:
 
@@ -151,29 +165,94 @@ def read_serial():
             if not line:
                 continue
 
-            matches = re.findall(
-                r"T(\d+):(-?\d+(?:\.\d+)?)",
-                line
+            # ==========================================
+            # VALIDATE FRAME
+            # ==========================================
+
+            if not line.startswith("C:"):
+                continue
+
+            if not line.endswith("|END"):
+                continue
+
+            parts = line.split("|")
+
+            if len(parts) != 11:
+                continue
+
+            try:
+                incoming_cycle = int(parts[0].split(":")[1])
+            except (ValueError, IndexError):
+                continue
+
+            # ==========================================
+            # PARSE NTC DATA
+            # ==========================================
+
+            parsed_raw = {}
+            parsed_average = {}
+
+            valid_frame = True
+
+            for i in range(1, 10):
+
+                sensor_part = parts[i]
+
+                if ":" not in sensor_part:
+                    valid_frame = False
+                    break
+
+                sensor_label, values_text = sensor_part.split(
+                    ":", 1
+                )
+
+                if sensor_label != f"N{i}":
+                    valid_frame = False
+                    break
+
+                try:
+                    values = [
+                        float(value)
+                        for value in values_text.split(",")
+                    ]
+                except ValueError:
+                    valid_frame = False
+                    break
+
+                # Lima raw temperature + satu average
+                if len(values) != 6:
+                    valid_frame = False
+                    break
+
+                # Validasi angka hasil pembacaan
+                if not all(
+                    -100.0 <= value <= 200.0
+                    for value in values
+                ):
+                    valid_frame = False
+                    break
+
+                parsed_raw[f"N{i}"] = values[:5]
+                parsed_average[f"T{i}"] = values[5]
+
+            if not valid_frame:
+                continue
+
+            # ==========================================
+            # PUBLISH COMPLETE CYCLE
+            # ==========================================
+
+            timestamp = datetime.now().isoformat(
+                timespec="milliseconds"
             )
 
-            if matches:
+            with data_lock:
 
-                with data_lock:
+                raw_ntc_data.update(parsed_raw)
+                ntc_data.update(parsed_average)
 
-                    for sensor, temperature in matches:
-
-                        name = f"T{sensor}"
-
-                        if name in ntc_data:
-
-                            try:
-                                ntc_data[name] = float(temperature)
-
-                            except ValueError:
-                                print(
-                                    "Invalid temperature:",
-                                    temperature
-                                )
+                cycle_id = incoming_cycle
+                cycle_timestamp = timestamp
 
         except (serial.SerialException, OSError) as error:
 
@@ -181,7 +260,6 @@ def read_serial():
 
             with serial_write_lock:
 
-                # Jangan mengganggu koneksi baru
                 if ser is connection:
 
                     ser = None
@@ -197,11 +275,11 @@ def read_serial():
                         "port": None
                     })
 
-            # Hentikan recording jika koneksi terputus
-            stop_recording("Error: STM32 disconnected")
+            stop_recording(
+                "Error: STM32 disconnected"
+            )
 
             time.sleep(0.2)
-
 
 # ==========================================
 # SEND COMMAND TO STM32
@@ -235,6 +313,49 @@ def send_stm32_command(command):
 
         return False
 
+# ==========================================
+# WRITE ONE COMPLETE CYCLE TO EXCEL
+# ==========================================
+
+def save_cycle_to_excel(filename, snapshot):
+
+    raw_row = [
+        snapshot["timestamp"],
+        snapshot["cycle_id"]
+    ]
+
+    # Lima raw temperature untuk setiap NTC
+    for i in range(1, 10):
+
+        raw_row.extend(
+            snapshot["raw"][f"N{i}"]
+        )
+
+    # Average dari STM32
+    average_row = [
+        snapshot["cycle_id"],
+        snapshot["timestamp"]
+    ]
+
+    average_row.extend(
+        snapshot["temperature"][f"T{i}"]
+        for i in range(1, 10)
+    )
+
+    workbook = load_workbook(filename)
+
+    try:
+
+        workbook["Raw Data"].append(raw_row)
+
+        workbook["Average 5 Samples"].append(
+            average_row
+        )
+
+        workbook.save(filename)
+
+    finally:
+        workbook.close()
 
 # ==========================================
 # RECORDING WORKER
@@ -242,7 +363,14 @@ def send_stm32_command(command):
 
 def recording_worker():
 
+    current_filename = None
+    last_save_time = None
+
     while True:
+
+        # ==========================================
+        # CHECK SESSION
+        # ==========================================
 
         with session_lock:
 
@@ -258,80 +386,163 @@ def recording_worker():
 
                 elapsed = time.monotonic() - start
 
-                remaining = max(
+                session["remaining"] = max(
                     0,
                     duration - elapsed
                 )
 
-                session["remaining"] = remaining
-
                 should_stop = (
-                    mode == "timed" and remaining <= 0
+                    mode == "timed"
+                    and session["remaining"] <= 0
                 )
 
             else:
                 should_stop = False
 
         if not active:
-            time.sleep(0.1)
+
+            current_filename = None
+            last_save_time = None
+
+            time.sleep(0.05)
             continue
 
         if should_stop:
+
             stop_recording("Completed")
             continue
 
         if not serial_status["connected"]:
-            time.sleep(0.2)
+
+            time.sleep(0.1)
             continue
 
-        with data_lock:
-            snapshot = ntc_data.copy()
+        # ==========================================
+        # INITIALIZE NEW SESSION
+        # ==========================================
 
-        if all(
-            value is not None
-            for value in snapshot.values()
+        if current_filename != filename:
+
+            current_filename = filename
+            last_save_time = None
+
+        # ==========================================
+        # GET SENSOR SNAPSHOT
+        # ==========================================
+
+        with data_lock:
+
+            snapshot = {
+                "raw": {
+                    key: value.copy()
+                    for key, value in raw_ntc_data.items()
+                },
+
+                "temperature": ntc_data.copy(),
+
+                "cycle_id": cycle_id,
+                "timestamp": cycle_timestamp
+            }
+
+        # ==========================================
+        # VALIDATE SENSOR DATA
+        # ==========================================
+
+        if snapshot["timestamp"] is None:
+
+            time.sleep(0.05)
+            continue
+
+        complete = all(
+
+            snapshot["raw"].get(f"N{i}") is not None
+            and len(snapshot["raw"].get(f"N{i}", [])) == 5
+            and all(
+                value is not None
+                for value in snapshot["raw"][f"N{i}"]
+            )
+            and snapshot["temperature"].get(f"T{i}") is not None
+
+            for i in range(1, 10)
+        )
+
+        if not complete:
+
+            time.sleep(0.05)
+            continue
+
+        # ==========================================
+        # CHECK NEW CYCLE
+        # ==========================================
+
+        with session_lock:
+
+            last_saved_cycle = session["last_saved_cycle"]
+
+        if snapshot["cycle_id"] <= last_saved_cycle:
+
+            time.sleep(0.05)
+            continue
+
+        # ==========================================
+        # CHECK INTERVAL
+        # ==========================================
+
+        now = time.monotonic()
+
+        if (
+            last_save_time is not None
+            and now - last_save_time < interval
         ):
 
-            try:
+            time.sleep(0.05)
+            continue
 
-                with open(
-                    filename,
-                    "a",
-                    newline="",
-                    encoding="utf-8"
-                ) as file:
+        # ==========================================
+        # SAVE DATA
+        # ==========================================
 
-                    writer = csv.writer(file)
+        try:
 
-                    timestamp = datetime.now().isoformat(
-                        timespec="milliseconds"
-                    )
-
-                    row = [
-                        timestamp,
-                        *[
-                            snapshot[f"T{i}"]
-                            for i in range(1, 10)
-                        ]
-                    ]
-
-                    writer.writerow(row)
+            with excel_lock:
 
                 with session_lock:
 
-                    if session["active"]:
-                        session["rows"] += 1
+                    if (
+                        not session["active"]
+                        or session["filename"] != filename
+                        or snapshot["cycle_id"] <= session["last_saved_cycle"]
+                    ):
+                        continue
 
-            except OSError as error:
-
-                stop_recording(
-                    f"Error: {error}"
+                save_cycle_to_excel(
+                    filename,
+                    snapshot
                 )
 
-                continue
+                with session_lock:
 
-        time.sleep(interval)
+                    if session["filename"] == filename:
 
+                        session["last_saved_cycle"] = (
+                            snapshot["cycle_id"]
+                        )
+
+                        session["rows"] += 1
+
+            last_save_time = time.monotonic()
+
+        except Exception as error:
+
+            print("Excel Recording Error:", error)
+
+            stop_recording(
+                f"Error: {error}"
+            )
+
+            continue
+
+        time.sleep(0.05)
 
 # ==========================================
 # STOP RECORDING
@@ -344,19 +555,90 @@ def stop_recording(status="Manually Stopped"):
         if not session["active"]:
             return False
 
+        filename = session["filename"]
+
         session["active"] = False
 
         session["end_time"] = datetime.now().isoformat(
-            timespec="seconds"
+            timespec="milliseconds"
         )
 
         session["remaining"] = 0
         session["status"] = status
 
+    # Tunggu worker menyelesaikan penulisan yang sedang berjalan
+    with excel_lock:
+
+        with data_lock:
+
+            snapshot = {
+                "raw": {
+                    key: value.copy()
+                    for key, value in raw_ntc_data.items()
+                },
+
+                "temperature": ntc_data.copy(),
+
+                "cycle_id": cycle_id,
+                "timestamp": cycle_timestamp
+            }
+
+        with session_lock:
+
+            last_saved_cycle = session["last_saved_cycle"]
+
+        complete = (
+
+            snapshot["timestamp"] is not None
+
+            and all(
+
+                snapshot["raw"].get(f"N{i}") is not None
+                and len(snapshot["raw"].get(f"N{i}", [])) == 5
+                and all(
+                    value is not None
+                    for value in snapshot["raw"][f"N{i}"]
+                )
+                and snapshot["temperature"].get(f"T{i}") is not None
+
+                for i in range(1, 10)
+            )
+        )
+
+        if (
+            complete
+            and snapshot["cycle_id"] > last_saved_cycle
+        ):
+
+            try:
+
+                save_cycle_to_excel(
+                    filename,
+                    snapshot
+                )
+
+                with session_lock:
+
+                    if session["filename"] == filename:
+
+                        session["last_saved_cycle"] = (
+                            snapshot["cycle_id"]
+                        )
+
+                        session["rows"] += 1
+
+            except Exception as error:
+
+                print("Final Excel Save Error:", error)
+
+                with session_lock:
+                    session["status"] = (
+                        f"Error during final save: {error}"
+                    )
+
     send_stm32_command("STOP")
 
     return True
-
 
 # ==========================================
 # DASHBOARD ROUTE
@@ -599,11 +881,11 @@ def open_data_folder():
 # START RECORDING API
 # ==========================================
 
+
 @app.route("/api/start", methods=["POST"])
 def start_recording():
 
     if not serial_status["connected"]:
-
         return jsonify({
             "success": False,
             "message": "STM32 is not connected."
@@ -616,33 +898,28 @@ def start_recording():
     duration = config.get("duration", 0)
 
     if mode not in ("manual", "timed"):
-
         return jsonify({
             "success": False,
             "message": "Invalid recording mode."
         }), 400
 
     try:
-
         interval = float(interval)
         duration = int(duration)
 
     except (TypeError, ValueError):
-
         return jsonify({
             "success": False,
             "message": "Invalid interval or duration."
         }), 400
 
-    if interval not in (0.5, 1, 2, 5, 10):
-
+    if interval not in (0.5, 1.0, 2.0, 5.0, 10.0):
         return jsonify({
             "success": False,
             "message": "Invalid sampling interval."
         }), 400
 
     if mode == "timed" and not (1 <= duration <= 86400):
-
         return jsonify({
             "success": False,
             "message": "Duration must be between 1 and 86400 seconds."
@@ -651,7 +928,6 @@ def start_recording():
     with session_lock:
 
         if session["active"]:
-
             return jsonify({
                 "success": False,
                 "message": "Recording is already running."
@@ -661,37 +937,60 @@ def start_recording():
 
         filename = os.path.join(
             DATA_FOLDER,
-            f"NTC_Test_{now.strftime('%Y%m%d_%H%M%S')}.csv"
+            f"PCR-Temp_Test_{now.strftime('%Y%m%d_%H%M%S')}.xlsx"
         )
 
         try:
+            workbook = Workbook()
 
-            with open(
-                filename,
-                "w",
-                newline="",
-                encoding="utf-8"
-            ) as file:
+            # ==========================================
+            # SHEET 1: RAW DATA
+            # ==========================================
 
-                writer = csv.writer(file)
+            raw_sheet = workbook.active
+            raw_sheet.title = "Raw Data"
 
-                writer.writerow([
-                    "Timestamp",
-                    *[
-                        f"T{i}_C"
-                        for i in range(1, 10)
-                    ]
-                ])
+            raw_sheet.append([
+                "Timestamp",
+                "Cycle",
 
-        except OSError as error:
+                *[
+                    f"N{i} Sample {j} (°C)"
+                    for i in range(1, 10)
+                    for j in range(1, 6)
+                ]
+            ])
 
+            # ==========================================
+            # SHEET 2: AVERAGE 5 SAMPLES
+            # ==========================================
+
+            avg_sheet = workbook.create_sheet("Average 5 Samples")
+
+            avg_sheet.append([
+                "Cycle",
+                "Timestamp",
+
+                *[
+                    f"T{i} Average (°C)" if i != 9
+                    else "T9 Ambient Average (°C)"
+                    for i in range(1, 10)
+                ]
+            ])
+
+            workbook.save(filename)
+            workbook.close()
+
+        except Exception as error:
             return jsonify({
                 "success": False,
                 "message": str(error)
             }), 500
 
-        if not send_stm32_command("START"):
+        with data_lock:
+            initial_cycle_id = cycle_id
 
+        if not send_stm32_command("START"):
             return jsonify({
                 "success": False,
                 "message": "Failed to send START command to STM32."
@@ -707,14 +1006,14 @@ def start_recording():
             "remaining": duration if mode == "timed" else 0,
             "rows": 0,
             "status": "Recording",
-            "filename": filename
+            "filename": filename,
+            "last_saved_cycle": initial_cycle_id
         })
 
     return jsonify({
         "success": True,
         "message": "Recording started."
     })
-
 
 # ==========================================
 # STOP RECORDING API
